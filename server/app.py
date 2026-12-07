@@ -6,7 +6,6 @@ import hmac
 import io
 import json
 import os
-import re
 import secrets
 import sqlite3
 import time
@@ -15,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import quote, unquote
 
 import qrcode
 import uvicorn
@@ -22,13 +22,11 @@ from argon2 import PasswordHasher
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
-CLIENT_DIR = BASE_DIR / "client"
 DB_PATH = Path(os.getenv("GIGA_DB_PATH", str(BASE_DIR / "giga_exchange.db")))
 
 CORS_ORIGINS = [
@@ -44,6 +42,9 @@ PASSWORD_HASHER = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2, 
 QR_SECRET = os.getenv("GIGA_QR_SECRET", "giga-exchange-demo-secret-change-me")
 SESSION_TTL_DAYS = int(os.getenv("GIGA_SESSION_TTL_DAYS", "7"))
 LOGIN_ATTEMPTS: dict[str, deque[float]] = defaultdict(deque)
+
+# Bump this whenever the schema changes in a backwards-incompatible way.
+SCHEMA_VERSION = 3
 
 
 def now_utc() -> datetime:
@@ -83,6 +84,7 @@ def check_login_rate_limit(phone_number: str) -> None:
 
 
 def normalize_phone_number(value: str) -> str:
+    """Return the canonical user id for a phone number, e.g. ``+15550000001``."""
     cleaned = (value or "").strip()
     if not cleaned:
         raise ValueError("Phone number is required")
@@ -91,15 +93,6 @@ def normalize_phone_number(value: str) -> str:
     if not cleaned.isdigit() or len(cleaned) < 8 or len(cleaned) > 15:
         raise ValueError("Phone number must be 8-15 digits and may include a leading + sign")
     return f"+{cleaned}"
-
-
-def validate_username(value: str) -> str:
-    username = (value or "").strip()
-    if not username:
-        raise ValueError("Username is required")
-    if not re.fullmatch(r"[a-zA-Z0-9_.-]{3,24}", username):
-        raise ValueError("Username must be 3-24 characters and may include letters, numbers, underscores, dots, or hyphens")
-    return username
 
 
 def parse_amount_to_cents(raw_amount: Any) -> int:
@@ -130,15 +123,264 @@ def parse_amount_to_cents(raw_amount: Any) -> int:
     return int((quantized * Decimal("100")).to_integral_value())
 
 
-def cents_to_gex_text(cents: int) -> str:
-    return f"{Decimal(cents) / Decimal('100'):.2f} GEX"
-
-
 def db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _table_columns(conn: sqlite3.Connection, name: str) -> dict[str, str]:
+    return {row["name"]: (row["type"] or "").upper() for row in conn.execute(f"PRAGMA table_info({name})")}
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    # The user id *is* the normalized phone number. There is no username.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            password_hash TEXT NOT NULL,
+            balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS transactions (
+            id TEXT PRIMARY KEY,
+            sender_user_id TEXT NOT NULL,
+            receiver_user_id TEXT NOT NULL,
+            amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+            status TEXT NOT NULL DEFAULT 'completed',
+            description TEXT,
+            created_at TEXT NOT NULL,
+            idempotency_key TEXT,
+            FOREIGN KEY(sender_user_id) REFERENCES users(id),
+            FOREIGN KEY(receiver_user_id) REFERENCES users(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            token_hash TEXT NOT NULL UNIQUE,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            user_agent TEXT,
+            ip_address TEXT,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS audit_log (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            action TEXT NOT NULL,
+            details_json TEXT,
+            created_at TEXT NOT NULL,
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            operation TEXT NOT NULL,
+            response_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (user_id, id),
+            FOREIGN KEY(user_id) REFERENCES users(id)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _migrate_legacy_schema(conn: sqlite3.Connection) -> None:
+    """Migrate the old integer-id + username schema to phone-number ids.
+
+    The legacy schema stored an auto-increment integer ``users.id``, a
+    ``username`` column and a separate ``wallets`` table. The current schema
+    uses the normalized phone number as the primary key and stores the balance
+    directly on the user row. Any existing users, balances, transactions and
+    sessions are preserved.
+    """
+    conn.execute("PRAGMA foreign_keys = OFF")
+    old_id_to_phone: dict[int, str] = {}
+    migrated_users: list[dict[str, Any]] = []
+
+    if _table_exists(conn, "users"):
+        for row in conn.execute("SELECT * FROM users").fetchall():
+            phone = row["phone_number"] if "phone_number" in row.keys() else str(row["id"])
+            old_id_to_phone[row["id"]] = phone
+            migrated_users.append(
+                {
+                    "id": phone,
+                    "password_hash": row["password_hash"],
+                    "balance_cents": 0,
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                }
+            )
+
+    if _table_exists(conn, "wallets"):
+        for row in conn.execute("SELECT * FROM wallets").fetchall():
+            phone = old_id_to_phone.get(row["user_id"])
+            if phone is None:
+                continue
+            for user in migrated_users:
+                if user["id"] == phone:
+                    user["balance_cents"] = row["balance_cents"]
+                    user["updated_at"] = row["updated_at"]
+
+    migrated_transactions: list[dict[str, Any]] = []
+    if _table_exists(conn, "transactions"):
+        for row in conn.execute("SELECT * FROM transactions").fetchall():
+            sender = old_id_to_phone.get(row["sender_user_id"])
+            receiver = old_id_to_phone.get(row["receiver_user_id"])
+            if sender is None or receiver is None:
+                continue
+            migrated_transactions.append(
+                {
+                    "id": row["id"],
+                    "sender_user_id": sender,
+                    "receiver_user_id": receiver,
+                    "amount_cents": row["amount_cents"],
+                    "status": row["status"],
+                    "description": row["description"],
+                    "created_at": row["created_at"],
+                    "idempotency_key": row["idempotency_key"] if "idempotency_key" in row.keys() else None,
+                }
+            )
+
+    migrated_sessions: list[dict[str, Any]] = []
+    if _table_exists(conn, "sessions"):
+        for row in conn.execute("SELECT * FROM sessions").fetchall():
+            phone = old_id_to_phone.get(row["user_id"])
+            if phone is None:
+                continue
+            migrated_sessions.append(
+                {
+                    "id": row["id"],
+                    "user_id": phone,
+                    "token_hash": row["token_hash"],
+                    "expires_at": row["expires_at"],
+                    "created_at": row["created_at"],
+                    "user_agent": row["user_agent"],
+                    "ip_address": row["ip_address"],
+                }
+            )
+
+    migrated_audit: list[dict[str, Any]] = []
+    if _table_exists(conn, "audit_log"):
+        for row in conn.execute("SELECT * FROM audit_log").fetchall():
+            phone = old_id_to_phone.get(row["user_id"])
+            if phone is None:
+                continue
+            migrated_audit.append(
+                {
+                    "id": row["id"],
+                    "user_id": phone,
+                    "action": row["action"],
+                    "details_json": row["details_json"],
+                    "created_at": row["created_at"],
+                }
+            )
+
+    migrated_idempotency: list[dict[str, Any]] = []
+    if _table_exists(conn, "idempotency_keys"):
+        for row in conn.execute("SELECT * FROM idempotency_keys").fetchall():
+            phone = old_id_to_phone.get(row["user_id"])
+            if phone is None:
+                continue
+            migrated_idempotency.append(
+                {
+                    "id": row["id"],
+                    "user_id": phone,
+                    "operation": row["operation"],
+                    "response_json": row["response_json"],
+                    "created_at": row["created_at"],
+                }
+            )
+
+    for table in ("idempotency_keys", "audit_log", "sessions", "transactions", "wallets", "users"):
+        if _table_exists(conn, table):
+            conn.execute(f"DROP TABLE {table}")
+
+    _create_schema(conn)
+
+    conn.executemany(
+        "INSERT OR IGNORE INTO users (id, password_hash, balance_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        [
+            (u["id"], u["password_hash"], u["balance_cents"], u["created_at"], u["updated_at"])
+            for u in migrated_users
+        ],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO transactions (id, sender_user_id, receiver_user_id, amount_cents, status, description, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                t["id"],
+                t["sender_user_id"],
+                t["receiver_user_id"],
+                t["amount_cents"],
+                t["status"],
+                t["description"],
+                t["created_at"],
+                t["idempotency_key"],
+            )
+            for t in migrated_transactions
+        ],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO sessions (id, user_id, token_hash, expires_at, created_at, user_agent, ip_address) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+            (s["id"], s["user_id"], s["token_hash"], s["expires_at"], s["created_at"], s["user_agent"], s["ip_address"])
+            for s in migrated_sessions
+        ],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO audit_log (id, user_id, action, details_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        [(a["id"], a["user_id"], a["action"], a["details_json"], a["created_at"]) for a in migrated_audit],
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO idempotency_keys (id, user_id, operation, response_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        [(i["id"], i["user_id"], i["operation"], i["response_json"], i["created_at"]) for i in migrated_idempotency],
+    )
+    conn.execute("PRAGMA foreign_keys = ON")
+
+
+def _migrate_remove_currency_columns(conn: sqlite3.Connection) -> None:
+    """Drop the legacy currency column; the API now deals in bare amounts."""
+    for table in ("users", "transactions"):
+        if not _table_exists(conn, table):
+            continue
+        if "currency" not in _table_columns(conn, table):
+            continue
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN currency")
 
 
 def ensure_database(force_reset: bool = False) -> None:
@@ -148,89 +390,17 @@ def ensure_database(force_reset: bool = False) -> None:
 
     conn = db_connection()
     try:
+        legacy = False
+        if _table_exists(conn, "users"):
+            columns = _table_columns(conn, "users")
+            legacy = "username" in columns or "phone_number" in columns or columns.get("id") != "TEXT"
+        if legacy:
+            _migrate_legacy_schema(conn)
+        _create_schema(conn)
+        _migrate_remove_currency_columns(conn)
         conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                phone_number TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS wallets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL UNIQUE,
-                balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
-                currency TEXT NOT NULL DEFAULT 'GEX',
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS transactions (
-                id TEXT PRIMARY KEY,
-                sender_wallet_id INTEGER NOT NULL,
-                receiver_wallet_id INTEGER NOT NULL,
-                sender_user_id INTEGER NOT NULL,
-                receiver_user_id INTEGER NOT NULL,
-                amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
-                currency TEXT NOT NULL DEFAULT 'GEX',
-                status TEXT NOT NULL DEFAULT 'completed',
-                description TEXT,
-                created_at TEXT NOT NULL,
-                idempotency_key TEXT,
-                FOREIGN KEY(sender_wallet_id) REFERENCES wallets(id),
-                FOREIGN KEY(receiver_wallet_id) REFERENCES wallets(id),
-                FOREIGN KEY(sender_user_id) REFERENCES users(id),
-                FOREIGN KEY(receiver_user_id) REFERENCES users(id)
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                token_hash TEXT NOT NULL UNIQUE,
-                expires_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                user_agent TEXT,
-                ip_address TEXT,
-                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS audit_log (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                action TEXT NOT NULL,
-                details_json TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS idempotency_keys (
-                id TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                operation TEXT NOT NULL,
-                response_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(user_id) REFERENCES users(id)
-            )
-            """
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', ?)",
+            (str(SCHEMA_VERSION),),
         )
         conn.commit()
     finally:
@@ -252,42 +422,41 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def get_user_by_phone(phone_number: str) -> Optional[sqlite3.Row]:
-    with db_connection() as conn:
-        return conn.execute("SELECT * FROM users WHERE phone_number = ?", (phone_number,)).fetchone()
-
-
-def get_user_by_id(user_id: int) -> Optional[sqlite3.Row]:
-    with db_connection() as conn:
+def get_user_by_id(user_id: str) -> Optional[sqlite3.Row]:
+    conn = db_connection()
+    try:
         return conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    finally:
+        conn.close()
 
 
-def get_wallet_for_user(user_id: int) -> Optional[sqlite3.Row]:
-    with db_connection() as conn:
-        return conn.execute("SELECT * FROM wallets WHERE user_id = ?", (user_id,)).fetchone()
+def get_user_by_phone(phone_number: str) -> Optional[sqlite3.Row]:
+    return get_user_by_id(phone_number)
+
+
+def get_wallet_for_user(user_id: str) -> Optional[sqlite3.Row]:
+    return get_user_by_id(user_id)
 
 
 def get_user_public(user: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": user["id"],
-        "username": user["username"],
-        "phone_number": user["phone_number"],
+        "phone_number": user["id"],
+        "balance_cents": user["balance_cents"],
         "created_at": user["created_at"],
     }
 
 
-def get_wallet_public(wallet: sqlite3.Row) -> dict[str, Any]:
+def get_wallet_public(user: sqlite3.Row) -> dict[str, Any]:
     return {
-        "id": wallet["id"],
-        "user_id": wallet["user_id"],
-        "balance_cents": wallet["balance_cents"],
-        "currency": wallet["currency"],
-        "created_at": wallet["created_at"],
-        "updated_at": wallet["updated_at"],
+        "user_id": user["id"],
+        "balance_cents": user["balance_cents"],
+        "created_at": user["created_at"],
+        "updated_at": user["updated_at"],
     }
 
 
-def add_audit_log(user_id: int, action: str, details: dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> None:
+def add_audit_log(user_id: str, action: str, details: dict[str, Any], conn: Optional[sqlite3.Connection] = None) -> None:
     should_close = conn is None
     if conn is None:
         conn = db_connection()
@@ -303,14 +472,15 @@ def add_audit_log(user_id: int, action: str, details: dict[str, Any], conn: Opti
             conn.close()
 
 
-def generate_qr_payload_for_user_id(user_id: int) -> str:
+def generate_qr_payload_for_user_id(user_id: str) -> str:
     timestamp = int(time.time())
     payload = f"{user_id}:{timestamp}"
     signature = hmac.new(QR_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"gigaexchange://pay?user={user_id}&ts={timestamp}&sig={signature}"
+    encoded_user = quote(user_id, safe="")
+    return f"gigaexchange://pay?user={encoded_user}&ts={timestamp}&sig={signature}"
 
 
-def resolve_qr_payload(payload: str) -> int:
+def resolve_qr_payload(payload: str) -> str:
     if not payload or not payload.startswith("gigaexchange://pay?"):
         raise ValueError("QR payload is invalid")
 
@@ -329,27 +499,31 @@ def resolve_qr_payload(payload: str) -> int:
     if not user_id or not ts or not sig:
         raise ValueError("QR payload is missing required fields")
 
+    user_id = unquote(user_id)
     expected = hmac.new(QR_SECRET.encode("utf-8"), f"{user_id}:{ts}".encode("utf-8"), hashlib.sha256).hexdigest()
     if not hmac.compare_digest(expected, sig):
         raise ValueError("QR payload signature is invalid")
 
     try:
-        user_id_int = int(user_id)
+        user_id = normalize_phone_number(user_id)
     except ValueError as exc:
         raise ValueError("QR payload user id is invalid") from exc
 
-    if not get_user_by_id(user_id_int):
+    if not get_user_by_id(user_id):
         raise ValueError("QR payload references a non-existent user")
-    return user_id_int
+    return user_id
 
 
 def get_session_for_token(token: str) -> Optional[sqlite3.Row]:
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with db_connection() as conn:
+    conn = db_connection()
+    try:
         return conn.execute("SELECT * FROM sessions WHERE token_hash = ? AND expires_at > ?", (token_hash, iso_now())).fetchone()
+    finally:
+        conn.close()
 
 
-def create_session_for_user(user_id: int, user_agent: Optional[str], ip_address: Optional[str]) -> str:
+def create_session_for_user(user_id: str, user_agent: Optional[str], ip_address: Optional[str]) -> str:
     token = secrets.token_urlsafe(32)
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     session_id = f"SES-{secrets.token_hex(8).upper()}"
@@ -396,7 +570,6 @@ async def get_current_user(request: Request) -> sqlite3.Row:
 
 class RegisterRequest(BaseModel):
     phone_number: str
-    username: str
     password: str
     confirm_password: str
 
@@ -406,11 +579,6 @@ class RegisterRequest(BaseModel):
     @classmethod
     def validate_phone(cls, value: str) -> str:
         return normalize_phone_number(value)
-
-    @field_validator("username")
-    @classmethod
-    def validate_username_field(cls, value: str) -> str:
-        return validate_username(value)
 
     @field_validator("password")
     @classmethod
@@ -491,81 +659,59 @@ def response_json(status_code: int, success: bool, message: str, **payload) -> J
     return JSONResponse(status_code=status_code, content=body)
 
 
-def resolve_recipient_by_identifier(user_id: int, identifier: str) -> sqlite3.Row:
+def resolve_recipient_by_identifier(sender_user_id: str, identifier: str) -> sqlite3.Row:
     value = str(identifier).strip()
     if not value:
         raise ValueError("Recipient is required")
 
+    try:
+        recipient_phone = normalize_phone_number(value)
+    except ValueError as exc:
+        raise ValueError("Recipient not found") from exc
+
     conn = db_connection()
     try:
-        if value.isdigit():
-            candidate = conn.execute("SELECT * FROM users WHERE id = ?", (int(value),)).fetchone()
-            if candidate is not None:
-                if candidate["id"] == user_id:
-                    raise ValueError("You cannot send money to yourself")
-                return candidate
-
-        if value.startswith("+") or value.replace("+", "").isdigit():
-            candidate = conn.execute("SELECT * FROM users WHERE phone_number = ?", (normalize_phone_number(value),)).fetchone()
-            if candidate is not None:
-                if candidate["id"] == user_id:
-                    raise ValueError("You cannot send money to yourself")
-                return candidate
-
-        candidate = conn.execute("SELECT * FROM users WHERE username = ?", (value,)).fetchone()
-        if candidate is not None:
-            if candidate["id"] == user_id:
-                raise ValueError("You cannot send money to yourself")
-            return candidate
-
-        if value.isdigit():
-            candidate = conn.execute("SELECT * FROM users WHERE id = ?", (int(value),)).fetchone()
-            if candidate is not None:
-                if candidate["id"] == user_id:
-                    raise ValueError("You cannot send money to yourself")
-                return candidate
-
-        raise ValueError("Recipient not found")
+        candidate = conn.execute("SELECT * FROM users WHERE id = ?", (recipient_phone,)).fetchone()
+        if candidate is None:
+            raise ValueError("Recipient not found")
+        if candidate["id"] == sender_user_id:
+            raise ValueError("You cannot send money to yourself")
+        return candidate
     finally:
         conn.close()
 
 
 def ensure_demo_accounts() -> None:
-    with db_connection() as conn:
+    conn = db_connection()
+    try:
         user_count = conn.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"]
         if user_count > 0:
             return
         now = iso_now()
         demo_password_hash = hash_password("Password123!")
         conn.execute(
-            "INSERT INTO users (username, phone_number, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            ("demo", "+15550000001", demo_password_hash, now, now),
+            "INSERT INTO users (id, password_hash, balance_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("+15550000001", demo_password_hash, 100000, now, now),
         )
         conn.execute(
-            "INSERT INTO users (username, phone_number, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            ("merchant", "+15550000002", demo_password_hash, now, now),
-        )
-        conn.execute(
-            "INSERT INTO wallets (user_id, balance_cents, currency, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (1, 100000, "GEX", now, now),
-        )
-        conn.execute(
-            "INSERT INTO wallets (user_id, balance_cents, currency, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (2, 250000, "GEX", now, now),
+            "INSERT INTO users (id, password_hash, balance_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            ("+15550000002", demo_password_hash, 250000, now, now),
         )
         conn.commit()
+    finally:
+        conn.close()
 
 
 ensure_demo_accounts()
 
 
-def execute_transfer(sender_user_id: int, recipient_identifier: str, amount_value: Any, description: str = "", idempotency_key: Optional[str] = None) -> dict[str, Any]:
+def execute_transfer(sender_user_id: str, recipient_identifier: str, amount_value: Any, description: str = "", idempotency_key: Optional[str] = None) -> dict[str, Any]:
     amount_cents = parse_amount_to_cents(amount_value)
 
     if not recipient_identifier or not str(recipient_identifier).strip():
         raise ValueError("Recipient is required")
 
-    if not isinstance(sender_user_id, int):
+    if not isinstance(sender_user_id, str) or not sender_user_id:
         raise ValueError("Sender is invalid")
 
     recipient_user = resolve_recipient_by_identifier(sender_user_id, recipient_identifier)
@@ -576,15 +722,15 @@ def execute_transfer(sender_user_id: int, recipient_identifier: str, amount_valu
     try:
         conn.execute("BEGIN IMMEDIATE")
 
-        sender_wallet = conn.execute("SELECT * FROM wallets WHERE user_id = ?", (sender_user_id,)).fetchone()
-        if sender_wallet is None:
-            raise ValueError("Sender wallet not found")
-        if sender_wallet["balance_cents"] < amount_cents:
+        sender = conn.execute("SELECT * FROM users WHERE id = ?", (sender_user_id,)).fetchone()
+        if sender is None:
+            raise ValueError("Sender not found")
+        if sender["balance_cents"] < amount_cents:
             raise ValueError("Insufficient balance")
 
-        receiver_wallet = conn.execute("SELECT * FROM wallets WHERE user_id = ?", (recipient_user["id"],)).fetchone()
-        if receiver_wallet is None:
-            raise ValueError("Recipient wallet not found")
+        receiver = conn.execute("SELECT * FROM users WHERE id = ?", (recipient_user["id"],)).fetchone()
+        if receiver is None:
+            raise ValueError("Recipient not found")
 
         normalized_key = (idempotency_key or "").strip()
         if normalized_key:
@@ -598,27 +744,24 @@ def execute_transfer(sender_user_id: int, recipient_identifier: str, amount_valu
                 return tx_data
 
         tx_id = f"TXN-{secrets.token_hex(4).upper()}"
-        sender_new_balance = sender_wallet["balance_cents"] - amount_cents
-        receiver_new_balance = receiver_wallet["balance_cents"] + amount_cents
+        sender_new_balance = sender["balance_cents"] - amount_cents
+        receiver_new_balance = receiver["balance_cents"] + amount_cents
 
         conn.execute(
-            "UPDATE wallets SET balance_cents = ?, updated_at = ? WHERE id = ?",
-            (sender_new_balance, iso_now(), sender_wallet["id"]),
+            "UPDATE users SET balance_cents = ?, updated_at = ? WHERE id = ?",
+            (sender_new_balance, iso_now(), sender_user_id),
         )
         conn.execute(
-            "UPDATE wallets SET balance_cents = ?, updated_at = ? WHERE id = ?",
-            (receiver_new_balance, iso_now(), receiver_wallet["id"]),
+            "UPDATE users SET balance_cents = ?, updated_at = ? WHERE id = ?",
+            (receiver_new_balance, iso_now(), recipient_user["id"]),
         )
         conn.execute(
-            "INSERT INTO transactions (id, sender_wallet_id, receiver_wallet_id, sender_user_id, receiver_user_id, amount_cents, currency, status, description, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO transactions (id, sender_user_id, receiver_user_id, amount_cents, status, description, created_at, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 tx_id,
-                sender_wallet["id"],
-                receiver_wallet["id"],
                 sender_user_id,
                 recipient_user["id"],
                 amount_cents,
-                "GEX",
                 "completed",
                 description[:200] if description else "",
                 iso_now(),
@@ -634,8 +777,7 @@ def execute_transfer(sender_user_id: int, recipient_identifier: str, amount_valu
                 "sender_user_id": sender_user_id,
                 "receiver_user_id": recipient_user["id"],
                 "amount_cents": amount_cents,
-                "amount_gex": f"{Decimal(amount_cents) / Decimal('100'):.2f}",
-                "currency": "GEX",
+                "amount": f"{Decimal(amount_cents) / Decimal('100'):.2f}",
                 "status": "completed",
                 "description": description[:200] if description else "",
                 "created_at": iso_now(),
@@ -662,7 +804,7 @@ def execute_transfer(sender_user_id: int, recipient_identifier: str, amount_valu
         conn.close()
 
 
-app = FastAPI(title="Giga Exchange API", version="1.0.0")
+app = FastAPI(title="Giga Exchange API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -683,7 +825,7 @@ async def security_headers_middleware(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-    response.headers["Permissions-Policy"] = "camera=(self), microphone=()"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=()"
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; img-src 'self' data:; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
         "style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'self';"
@@ -694,14 +836,6 @@ async def security_headers_middleware(request: Request, call_next):
     return response
 
 
-@app.get("/")
-def home() -> FileResponse:
-    return FileResponse(CLIENT_DIR / "index.html")
-
-
-app.mount("/client", StaticFiles(directory=str(CLIENT_DIR)), name="client")
-
-
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "giga-exchange"}
@@ -709,41 +843,32 @@ def health() -> dict[str, str]:
 
 @app.post("/api/auth/register")
 def register_user(payload: RegisterRequest):
-    phone_number = payload.phone_number
-    username = payload.username
+    user_id = payload.phone_number
 
     conn = db_connection()
     try:
-        existing_user = conn.execute(
-            "SELECT id FROM users WHERE phone_number = ? OR username = ?",
-            (phone_number, username),
-        ).fetchone()
+        existing_user = conn.execute("SELECT id FROM users WHERE id = ?", (user_id,)).fetchone()
         if existing_user is not None:
             raise HTTPException(
                 status_code=409,
-                detail={"success": False, "error": {"code": "USER_EXISTS", "message": "A user with that phone number or username already exists"}},
+                detail={"success": False, "error": {"code": "USER_EXISTS", "message": "A user with that phone number already exists"}},
             )
 
         now = iso_now()
-        user_id = conn.execute(
-            "INSERT INTO users (username, phone_number, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (username, phone_number, hash_password(payload.password), now, now),
-        ).lastrowid
         conn.execute(
-            "INSERT INTO wallets (user_id, balance_cents, currency, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, 0, "GEX", now, now),
+            "INSERT INTO users (id, password_hash, balance_cents, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, hash_password(payload.password), 0, now, now),
         )
+        add_audit_log(user_id, "registered", {"phone_number": user_id}, conn=conn)
         conn.commit()
 
         user_row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
-        wallet_row = conn.execute("SELECT * FROM wallets WHERE user_id = ?", (user_id,)).fetchone()
-        add_audit_log(user_id, "registered", {"phone_number": phone_number, "username": username}, conn=conn)
         return response_json(
             status_code=201,
             success=True,
             message="Account created successfully",
             user=get_user_public(user_row),
-            wallet=get_wallet_public(wallet_row),
+            wallet=get_wallet_public(user_row),
         )
     except HTTPException:
         conn.rollback()
@@ -757,19 +882,18 @@ def register_user(payload: RegisterRequest):
 
 @app.post("/api/auth/login")
 def login_user(payload: LoginRequest):
-    phone_number = payload.phone_number
-    check_login_rate_limit(phone_number)
+    user_id = payload.phone_number
+    check_login_rate_limit(user_id)
 
-    user = get_user_by_phone(phone_number)
+    user = get_user_by_id(user_id)
     if user is None or not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(
             status_code=401,
             detail={"success": False, "error": {"code": "INVALID_CREDENTIALS", "message": "Invalid phone number or password"}},
         )
 
-    LOGIN_ATTEMPTS[phone_number].clear()
+    LOGIN_ATTEMPTS[user_id].clear()
     token = create_session_for_user(user["id"], "Unknown", "local")
-    wallet = get_wallet_for_user(user["id"])
     return response_json(
         status_code=200,
         success=True,
@@ -777,7 +901,7 @@ def login_user(payload: LoginRequest):
         token=token,
         expires_at=expires_at_from_now(),
         user=get_user_public(user),
-        wallet=get_wallet_public(wallet),
+        wallet=get_wallet_public(user),
     )
 
 
@@ -800,8 +924,8 @@ def change_password(request: Request, payload: ChangePasswordRequest, current_us
     conn = db_connection()
     try:
         conn.execute("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?", (hash_password(payload.new_password), iso_now(), user["id"]))
-        conn.commit()
         add_audit_log(user["id"], "password_changed", {"user_id": user["id"]}, conn=conn)
+        conn.commit()
         return response_json(status_code=200, success=True, message="Password changed successfully")
     finally:
         conn.close()
@@ -809,22 +933,30 @@ def change_password(request: Request, payload: ChangePasswordRequest, current_us
 
 @app.get("/api/users/me")
 def get_my_profile(current_user: sqlite3.Row = Depends(get_current_user)):
-    wallet = get_wallet_for_user(current_user["id"])
     return response_json(
         status_code=200,
         success=True,
         message="Profile loaded",
         user=get_user_public(current_user),
-        wallet=get_wallet_public(wallet),
+        wallet=get_wallet_public(current_user),
     )
 
 
 @app.get("/api/users/{user_id}")
-def get_user_by_path(user_id: int, current_user: sqlite3.Row = Depends(get_current_user)):
-    if user_id != current_user["id"]:
+def get_user_by_path(user_id: str, current_user: sqlite3.Row = Depends(get_current_user)):
+    try:
+        normalized = normalize_phone_number(user_id)
+    except ValueError:
+        normalized = user_id
+    if normalized != current_user["id"]:
         raise HTTPException(status_code=403, detail={"success": False, "error": {"code": "FORBIDDEN", "message": "You can only access your own account"}})
-    wallet = get_wallet_for_user(user_id)
-    return response_json(status_code=200, success=True, message="User found", user=get_user_public(current_user), wallet=get_wallet_public(wallet))
+    return response_json(
+        status_code=200,
+        success=True,
+        message="User found",
+        user=get_user_public(current_user),
+        wallet=get_wallet_public(current_user),
+    )
 
 
 @app.get("/api/wallet")
@@ -841,16 +973,10 @@ def get_transactions(current_user: sqlite3.Row = Depends(get_current_user)):
     try:
         rows = conn.execute(
             """
-            SELECT t.*, sw.user_id AS sender_user_id, rw.user_id AS receiver_user_id,
-                   sender.username AS sender_username,
-                   receiver.username AS receiver_username
-            FROM transactions t
-            INNER JOIN wallets sw ON sw.id = t.sender_wallet_id
-            INNER JOIN wallets rw ON rw.id = t.receiver_wallet_id
-            INNER JOIN users sender ON sender.id = sw.user_id
-            INNER JOIN users receiver ON receiver.id = rw.user_id
-            WHERE sw.user_id = ? OR rw.user_id = ?
-            ORDER BY t.created_at DESC
+            SELECT *
+            FROM transactions
+            WHERE sender_user_id = ? OR receiver_user_id = ?
+            ORDER BY created_at DESC, rowid DESC
             """,
             (current_user["id"], current_user["id"]),
         ).fetchall()
@@ -862,11 +988,10 @@ def get_transactions(current_user: sqlite3.Row = Depends(get_current_user)):
                 {
                     "id": row["id"],
                     "direction": direction,
-                    "sender": {"id": row["sender_user_id"], "username": row["sender_username"]},
-                    "receiver": {"id": row["receiver_user_id"], "username": row["receiver_username"]},
+                    "sender": {"id": row["sender_user_id"]},
+                    "receiver": {"id": row["receiver_user_id"]},
                     "amount_cents": row["amount_cents"],
-                    "amount_gex": f"{Decimal(row['amount_cents']) / Decimal('100'):.2f}",
-                    "currency": row["currency"],
+                    "amount": f"{Decimal(row['amount_cents']) / Decimal('100'):.2f}",
                     "status": row["status"],
                     "description": row["description"],
                     "created_at": row["created_at"],
@@ -930,9 +1055,16 @@ async def demo_fund(request: Request):
         raise HTTPException(status_code=401, detail={"success": False, "error": {"code": "UNAUTHORIZED", "message": "Admin token required"}})
 
     body = await request.json()
-    username = body.get("username") if hasattr(body, "get") else None
-    if username is None:
-        raise HTTPException(status_code=400, detail={"success": False, "error": {"code": "BAD_REQUEST", "message": "username is required"}})
+    identifier = None
+    if hasattr(body, "get"):
+        identifier = body.get("user_id") or body.get("phone_number")
+    if identifier is None:
+        raise HTTPException(status_code=400, detail={"success": False, "error": {"code": "BAD_REQUEST", "message": "user_id (phone number) is required"}})
+
+    try:
+        user_id = normalize_phone_number(str(identifier))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"success": False, "error": {"code": "INVALID_PHONE", "message": str(exc)}}) from exc
 
     amount_raw = body.get("amount", body.get("amount_cents", 100000)) if hasattr(body, "get") else 100000
     try:
@@ -942,14 +1074,14 @@ async def demo_fund(request: Request):
 
     conn = db_connection()
     try:
-        user = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
         if user is None:
             raise HTTPException(status_code=404, detail={"success": False, "error": {"code": "USER_NOT_FOUND", "message": "User does not exist"}})
-        conn.execute("UPDATE wallets SET balance_cents = balance_cents + ?, updated_at = ? WHERE user_id = ?", (amount_cents, iso_now(), user["id"]))
+        conn.execute("UPDATE users SET balance_cents = balance_cents + ?, updated_at = ? WHERE id = ?", (amount_cents, iso_now(), user_id))
+        add_audit_log(user_id, "admin_demo_fund", {"amount_cents": amount_cents, "admin_token_used": True}, conn=conn)
         conn.commit()
-        wallet = conn.execute("SELECT * FROM wallets WHERE user_id = ?", (user["id"],)).fetchone()
-        add_audit_log(user["id"], "admin_demo_fund", {"amount_cents": amount_cents, "admin_token_used": True}, conn=conn)
-        return response_json(status_code=200, success=True, message="Demo funds added", wallet=get_wallet_public(wallet))
+        updated_user = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return response_json(status_code=200, success=True, message="Demo funds added", wallet=get_wallet_public(updated_user))
     finally:
         conn.close()
 

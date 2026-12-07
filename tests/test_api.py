@@ -1,5 +1,3 @@
-import json
-
 import pytest
 from fastapi.testclient import TestClient
 
@@ -14,39 +12,61 @@ def reset_db():
 
 client = TestClient(app)
 
+DEMO_PHONE = "+15550000001"
+MERCHANT_PHONE = "+15550000002"
+DEMO_PASSWORD = "Password123!"
+
+
+def register(phone_number: str, password: str = DEMO_PASSWORD):
+    return client.post(
+        "/api/auth/register",
+        json={"phone_number": phone_number, "password": password, "confirm_password": password},
+    )
+
+
+def login(phone_number: str, password: str = DEMO_PASSWORD):
+    return client.post("/api/auth/login", json={"phone_number": phone_number, "password": password})
+
+
+def auth_headers(phone_number: str, password: str = DEMO_PASSWORD) -> dict[str, str]:
+    response = login(phone_number, password)
+    return {"Authorization": f"Bearer {response.json()['token']}"}
+
+
+def test_health():
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "ok"
+
+
+def test_server_has_no_frontend():
+    # The application is backend-only; no static site is served at the root.
+    assert client.get("/").status_code == 404
+
 
 def test_register_and_login():
-    payload = {
-        "phone_number": "+15550009999",
-        "username": "alice",
-        "password": "Password123!",
-        "confirm_password": "Password123!",
-    }
-    res = client.post("/api/auth/register", json=payload)
+    res = register("+15550009999")
     assert res.status_code == 201, res.text
     data = res.json()
     assert data["success"] is True
-    assert data["user"]["username"] == "alice"
+    assert data["user"]["id"] == "+15550009999"
+    assert data["user"]["phone_number"] == "+15550009999"
+    assert "username" not in data["user"]
 
-    login = client.post("/api/auth/login", json={"phone_number": "+15550009999", "password": "Password123!"})
-    assert login.status_code == 200, login.text
-    assert "token" in login.json()
+    login_res = login("+15550009999")
+    assert login_res.status_code == 200, login_res.text
+    assert "token" in login_res.json()
+    assert login_res.json()["user"]["id"] == "+15550009999"
 
 
 def test_duplicate_phone_rejected():
-    payload = {
-        "phone_number": "+15550009999",
-        "username": "alice2",
-        "password": "Password123!",
-        "confirm_password": "Password123!",
-    }
-    res = client.post("/api/auth/register", json=payload)
+    res = register("+15550009999")
     assert res.status_code == 409
 
 
 def test_invalid_password_rejected():
-    login = client.post("/api/auth/login", json={"phone_number": "+15550009999", "password": "WrongPass!"})
-    assert login.status_code == 401
+    res = login("+15550009999", "WrongPass!")
+    assert res.status_code == 401
 
 
 def test_unauthorized_access():
@@ -55,86 +75,85 @@ def test_unauthorized_access():
 
 
 def test_wallet_created_on_register():
-    res = client.post(
-        "/api/auth/register",
-        json={"phone_number": "+15550008888", "username": "bob", "password": "Password123!", "confirm_password": "Password123!"},
-    )
+    res = register("+15550008888")
     assert res.status_code == 201
     wallet = res.json()["wallet"]
-    assert wallet["currency"] == "GEX"
+    assert wallet["user_id"] == "+15550008888"
+    assert "currency" not in wallet
     assert wallet["balance_cents"] == 0
 
 
 def test_successful_transfer():
-    demo_login = client.post("/api/auth/login", json={"phone_number": "+15550000001", "password": "Password123!"})
-    token = demo_login.json()["token"]
-    headers = {"Authorization": f"Bearer {token}"}
-    client.post(
-        "/api/auth/register",
-        json={"phone_number": "+15550007777", "username": "charlie", "password": "Password123!", "confirm_password": "Password123!"},
-    )
+    headers = auth_headers(DEMO_PHONE)
+    register("+15550007777")
     transfer = client.post(
         "/api/transactions/transfer",
         headers=headers,
-        json={"recipient": "charlie", "amount": "10.00", "description": "Groceries"},
+        json={"recipient": "+15550007777", "amount": "10.00", "description": "Groceries"},
     )
     assert transfer.status_code == 200, transfer.text
     assert transfer.json()["transaction"]["amount_cents"] == 1000
+    assert transfer.json()["transaction"]["amount"] == "10.00"
+    assert "currency" not in transfer.json()["transaction"]
+    assert transfer.json()["transaction"]["receiver_user_id"] == "+15550007777"
 
 
 def test_insufficient_balance_transfer():
-    register = client.post(
-        "/api/auth/register",
-        json={"phone_number": "+15550006666", "username": "lowbal", "password": "Password123!", "confirm_password": "Password123!"},
-    )
-    assert register.status_code == 201
-    login = client.post("/api/auth/login", json={"phone_number": "+15550006666", "password": "Password123!"})
-    token = login.json()["token"]
+    register("+15550006666")
+    headers = auth_headers("+15550006666")
     transfer = client.post(
         "/api/transactions/transfer",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"recipient": "demo", "amount": "1000.00", "description": "Too much"},
+        headers=headers,
+        json={"recipient": DEMO_PHONE, "amount": "1000.00", "description": "Too much"},
     )
     assert transfer.status_code == 400
     assert transfer.json()["error"]["code"] == "INSUFFICIENT_FUNDS"
 
 
 def test_invalid_amount_and_self_transfer():
-    demo_login = client.post("/api/auth/login", json={"phone_number": "+15550000001", "password": "Password123!"})
-    token = demo_login.json()["token"]
-    bad_amt = client.post("/api/transactions/transfer", headers={"Authorization": f"Bearer {token}"}, json={"recipient": "merchant", "amount": "0.00"})
+    headers = auth_headers(DEMO_PHONE)
+    bad_amt = client.post(
+        "/api/transactions/transfer",
+        headers=headers,
+        json={"recipient": MERCHANT_PHONE, "amount": "0.00"},
+    )
     assert bad_amt.status_code == 422
-    self_xfer = client.post("/api/transactions/transfer", headers={"Authorization": f"Bearer {token}"}, json={"recipient": "demo", "amount": "1.00"})
+
+    self_xfer = client.post(
+        "/api/transactions/transfer",
+        headers=headers,
+        json={"recipient": DEMO_PHONE, "amount": "1.00"},
+    )
     assert self_xfer.status_code == 400
     assert self_xfer.json()["error"]["code"] == "SELF_TRANSFER"
 
 
 def test_transaction_history_access_control():
-    demo_login = client.post("/api/auth/login", json={"phone_number": "+15550000001", "password": "Password123!"})
-    token = demo_login.json()["token"]
-    res = client.get("/api/transactions", headers={"Authorization": f"Bearer {token}"})
+    headers = auth_headers(DEMO_PHONE)
+    res = client.get("/api/transactions", headers=headers)
     assert res.status_code == 200
     data = res.json()["data"]
     assert len(data) >= 1
+    assert all(entry["sender"].get("id") for entry in data)
 
 
 def test_qr_resolution_and_idempotency():
-    demo_login = client.post("/api/auth/login", json={"phone_number": "+15550000001", "password": "Password123!"})
-    token = demo_login.json()["token"]
-    qr = client.get("/api/qr/me", headers={"Authorization": f"Bearer {token}"})
+    headers = auth_headers(DEMO_PHONE)
+    qr = client.get("/api/qr/me", headers=headers)
     payload = qr.json()["data"]["payload"]
     resolved = client.post("/api/qr/resolve", json={"payload": payload})
     assert resolved.status_code == 200
+    assert resolved.json()["user"]["id"] == DEMO_PHONE
 
     transfer = client.post(
         "/api/transactions/transfer",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"recipient": "merchant", "amount": "5.00", "description": "Repeat me", "idempotency_key": "idem-1"},
+        headers=headers,
+        json={"recipient": MERCHANT_PHONE, "amount": "5.00", "description": "Repeat me", "idempotency_key": "idem-1"},
     )
     second = client.post(
         "/api/transactions/transfer",
-        headers={"Authorization": f"Bearer {token}"},
-        json={"recipient": "merchant", "amount": "5.00", "description": "Repeat me", "idempotency_key": "idem-1"},
+        headers=headers,
+        json={"recipient": MERCHANT_PHONE, "amount": "5.00", "description": "Repeat me", "idempotency_key": "idem-1"},
     )
     assert transfer.status_code == 200
     assert second.status_code == 200
@@ -145,7 +164,8 @@ def test_admin_demo_fund_updates_wallet():
     res = client.post(
         "/api/admin/demo-fund",
         headers={"X-Admin-Token": "change-me-admin-token"},
-        json={"username": "demo", "amount": "25.00"},
+        json={"user_id": DEMO_PHONE, "amount": "25.00"},
     )
     assert res.status_code == 200, res.text
     assert res.json()["wallet"]["balance_cents"] >= 100000
+    assert res.json()["wallet"]["user_id"] == DEMO_PHONE
